@@ -10,9 +10,10 @@ end
 local policy = sibling("policy")
 local document = sibling("document")
 local unicode = sibling("unicode")(sibling("unicode_data"))
+local inline = sibling("inline")(unicode, policy)
 
 return {{Pandoc = function(doc)
   local options = policy.read(doc.meta)
   if not options.enabled then return doc end
-  return document.run(doc, options, policy, unicode)
+  return document.run(doc, options, policy, inline)
 end}}
