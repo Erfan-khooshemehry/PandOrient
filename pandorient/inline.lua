@@ -147,9 +147,7 @@ local function resolve_neutrals(units, base, bracket)
       local pair = quotes[cp] or bracket[cp]
       if pair and pair > 0 then
         stack[#stack + 1] = {index = i, close = pair}
-        unit.paired = true
       elseif pair then
-        unit.paired = true
         local pending = stack[#stack]
         if pending and pending.close == cp then
           stack[#stack] = nil
@@ -213,7 +211,7 @@ end
 local function desired(atom, base)
   local unit = atom.unit
   if unit.crosses_format then return false end
-  if base or unit.fixed then return unit.direction or false end
+  if unit.direction ~= base and (base or unit.fixed) then return unit.direction or false end
   return false
 end
 
@@ -222,7 +220,8 @@ local function format_summary(parts, base)
   for _, part in ipairs(parts) do
     local here
     if part.kind == "format" then
-      here = format_summary(part.children, base)
+      local nested = format_summary(part.children, base)
+      here = not part.boundary and nested or false
       part.uniform = here
     elseif part.kind == "text" then
       for _, atom in ipairs(part.atoms) do
@@ -263,20 +262,26 @@ return function(unicode, policy)
           add_atom(project, {})
         elseif tag == "Code" or tag == "Math" or (tag == "Link" and is_autolink(item)) then
           part.kind = "fixed"
-          local fixed = direction(rule, tag == "Link" and "ltr" or nil, policy)
+          local fixed = direction(rule, nil, policy)
+          if tag == "Link" and rule.explicit == nil and rule.direction == "auto" then fixed = "ltr" end
           part.fixed = fixed
           add_atom(project, {anchor = fixed, fixed = true})
         elseif tag == "Note" and includes_children(rule, true) then
           part.kind = "note"
           add_atom(project, {})
-        elseif formatting[tag] and includes_children(rule, false) then
+        elseif includes_children(rule, false) and (formatting[tag]
+            or (tag == "Span" and rule.explicit == nil and rule.direction == "inherit" and rule.role == "prose")) then
           part.kind, part.children = "format", {}
+          part.boundary = tag == "Span"
           collect(part.children, item.content, project, options, context, part)
         elseif label_slot[tag] and includes_children(rule, scope_tag[tag]) then
           part.kind = "scope"
           part.project = M.project(item.content, options, policy.context(rule))
           if rule.role == "prose" and tag ~= "Cite" then add_evidence(project, part.project) end
           project.hazard = project.hazard or part.project.hazard
+          add_atom(project, {})
+        elseif tag == "Span" or tag == "Link" then
+          part.kind, part.fixed = "fixed", policy.known_direction(rule.direction)
           add_atom(project, {})
         else
           add_atom(project, {})

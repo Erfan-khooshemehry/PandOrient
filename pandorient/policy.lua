@@ -59,6 +59,7 @@ local function settings(get, path, default_role)
         if result.reset_role then result.role = default_role end
       else
         result[names[name][1]] = parsed
+        if name == "content-role" then result.explicit_role = true end
       end
     end
   end
@@ -132,9 +133,10 @@ local function merge_classes(node, kind, options, baseline, reopen)
       end
     elseif rule.opaque and not reopen then
       result.opaque = true
-    elseif not rule.opaque then
+    else
       for _, key in ipairs({"traversal", "direction", "role", "strategy", "threshold"}) do
         local value = rule[key]
+        if rule.opaque then value = key == "role" and rule.explicit_role and rule.role or nil end
         if key == "role" and rule.reset_role and not value then value = baseline.role end
         if value ~= nil then
           local previous = result[key]
