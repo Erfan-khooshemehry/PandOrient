@@ -66,18 +66,83 @@ local function settings(get, path, default_role)
   return result
 end
 
-function M.read(meta)
+local function boolean(value, path, default)
+  if value == nil then return default end
+  if type(value) == "boolean" then return value end
+  local text = scalar(value, path)
+  if text == "true" or text == "false" then return text == "true" end
+  invalid(path, "true or false")
+end
+
+local grandfathered = {}
+for tag in ("en-gb-oed i-ami i-bnn i-default i-enochian i-hak i-klingon i-lux i-mingo i-navajo "
+    .. "i-pwn i-tao i-tay i-tsu sgn-be-fr sgn-be-nl sgn-ch-de art-lojban cel-gaulish "
+    .. "no-bok no-nyn zh-guoyu zh-hakka zh-min zh-min-nan zh-xiang"):gmatch("%S+") do
+  grandfathered[tag] = true
+end
+
+local function well_formed_tag(tag)
+  tag = tag:lower()
+  if grandfathered[tag] then return true end
+  if not tag:match("^[a-z][a-z0-9%-]*$") or tag:find("--", 1, true) or tag:sub(-1) == "-" then
+    return false
+  end
+  local parts = {}
+  for part in tag:gmatch("[^-]+") do
+    if #part > 8 then return false end
+    parts[#parts + 1] = part
+  end
+  local first = parts[1]
+  if first == "x" then return #parts > 1 end
+  if #first < 2 or not first:match("^[a-z]+$") then return false end
+  local i = 2
+  if #first <= 3 then
+    while i <= 4 and parts[i] and parts[i]:match("^[a-z][a-z][a-z]$") do i = i + 1 end
+  end
+  if parts[i] and parts[i]:match("^[a-z][a-z][a-z][a-z]$") then i = i + 1 end
+  if parts[i] and (parts[i]:match("^[a-z][a-z]$") or parts[i]:match("^%d%d%d$")) then i = i + 1 end
+  local variants = {}
+  while parts[i] and (#parts[i] >= 5 or (#parts[i] == 4 and parts[i]:match("^%d"))) do
+    if variants[parts[i]] then return false end
+    variants[parts[i]] = true
+    i = i + 1
+  end
+  local extensions = {}
+  while parts[i] and #parts[i] == 1 and parts[i] ~= "x" do
+    local extension = parts[i]
+    if extensions[extension] or not parts[i + 1] or #parts[i + 1] < 2 then return false end
+    extensions[extension] = true
+    repeat i = i + 1 until not parts[i + 1] or #parts[i + 1] == 1
+    i = i + 1
+  end
+  return not parts[i] or (parts[i] == "x" and parts[i + 1] ~= nil)
+end
+
+function M.read(meta, unicode)
   local input = meta.pandorient
-  local result = {enabled = true, strategy = "hybrid", threshold = 0.60, classes = {}, unknown = "opaque"}
+  local result = {
+    enabled = true, strategy = "hybrid", threshold = 0.60, classes = {}, unknown = "opaque",
+    direction = {enabled = true}, language = {enabled = false, scripts = {}},
+  }
   if input == nil then return result end
   mapping(input, "pandorient")
-  if input.enabled ~= nil then
-    local enabled = input.enabled
-    if type(enabled) ~= "boolean" then
-      enabled = scalar(enabled, "pandorient.enabled")
-      if enabled ~= "true" and enabled ~= "false" then invalid("pandorient.enabled", "true or false") end
+  if not boolean(input.enabled, "pandorient.enabled", true) then return {enabled = false} end
+  if input.direction ~= nil then
+    local direction = mapping(input.direction, "pandorient.direction")
+    result.direction.enabled = boolean(direction.enabled, "pandorient.direction.enabled", true)
+  end
+  if input.language ~= nil then
+    local language = mapping(input.language, "pandorient.language")
+    result.language.enabled = boolean(language.enabled, "pandorient.language.enabled", false)
+    if result.language.enabled and language.scripts ~= nil then
+      for script, value in pairs(mapping(language.scripts, "pandorient.language.scripts")) do
+        local path = "pandorient.language.scripts." .. script
+        if not unicode.script_names[script] then invalid(path, "a canonical Unicode script name") end
+        local tag = scalar(value, path)
+        if not well_formed_tag(tag) then invalid(path, "a well-formed BCP 47 tag") end
+        result.language.scripts[script] = tag
+      end
     end
-    if enabled == false or enabled == "false" then return {enabled = false} end
   end
   if input.detection ~= nil then
     local detection = mapping(input.detection, "pandorient.detection")
@@ -116,6 +181,7 @@ catalog("Link Quoted Cite", "prose", "auto", "all")
 catalog("Table TableHead TableBody TableFoot Row Cell", "layout", "inherit", "all")
 catalog("Figure", "mixed", "inherit", "all")
 catalog("Code Math", "literal", "ltr", "none")
+catalog("CodeBlock", "literal", "auto", "none")
 
 local transparent_classes = {
   references = true, ["csl-bib-body"] = true, ["hanging-indent"] = true, ["csl-entry"] = true,
@@ -186,6 +252,7 @@ function M.resolve(node, options, context, kind)
     traversal = traversal,
     direction = direction,
     explicit = attributes.dir,
+    language = attributes.lang,
     strategy = inherited_strategy or (not conflicts.strategy and registered.strategy) or options.strategy,
     threshold = inherited_threshold or (not conflicts.threshold and registered.threshold) or options.threshold,
     local_strategy = inherited_strategy,
@@ -193,8 +260,35 @@ function M.resolve(node, options, context, kind)
   }
 end
 
-function M.context(resolved, direction)
-  return {direction = direction, local_strategy = resolved.local_strategy, local_threshold = resolved.local_threshold}
+function M.native_language(value)
+  if pandoc.utils.type(value) == "Inlines" and #value == 1 and value[1].tag == "Str" then
+    value = value[1].text
+  end
+  if type(value) == "string" and value ~= "" then return value end
+end
+
+function M.same_language(a, b)
+  return a == b or (a and b and a:lower() == b:lower()) or false
+end
+
+function M.context(rule, parent, scope, values)
+  parent, values = parent or {}, values or {}
+  local explicit_language = M.native_language(rule.language)
+  local direction, represented = parent.direction, parent.represented
+  if values.direction ~= nil then direction = values.direction or nil end
+  if values.mark_direction then represented = direction end
+  return {
+    parent = parent, scope = scope,
+    explicit_direction = rule.explicit, explicit_language = explicit_language,
+    inherited_direction = parent.direction, inherited_language = parent.language,
+    direction = direction,
+    language = explicit_language or values.language or parent.language,
+    represented = represented,
+    represented_language = explicit_language or (values.mark_language and values.language) or parent.represented_language,
+    language_locked = explicit_language ~= nil or parent.language_locked,
+    local_strategy = rule.local_strategy or parent.local_strategy,
+    local_threshold = rule.local_threshold or parent.local_threshold,
+  }
 end
 
 return M

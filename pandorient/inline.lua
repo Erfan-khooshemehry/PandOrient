@@ -45,10 +45,25 @@ local function add_atom(project, atom)
   return atom
 end
 
-local function add_evidence(project, found)
+local function add_language(project, tag, count)
+  local key = tag:lower()
+  if not project.languages[key] then
+    project.languages[key] = {tag = tag, count = 0}
+    project.language_order[#project.language_order + 1] = key
+  end
+  project.languages[key].count = project.languages[key].count + count
+end
+
+local function add_evidence(project, found, include_language)
   project.first = project.first or found.first
   project.ltr = project.ltr + found.ltr
   project.rtl = project.rtl + found.rtl
+  if include_language then
+    for _, key in ipairs(found.language_order) do
+      local evidence = found.languages[key]
+      add_language(project, evidence.tag, evidence.count)
+    end
+  end
 end
 
 local function add_text(project, part, text, owner, unicode)
@@ -66,6 +81,12 @@ local function add_text(project, part, text, owner, unicode)
     if previous then previous.stop = position - 1 end
     previous = atom
     local found = strong[class]
+    if project.scripts then
+      local script = unicode.script(cp)
+      atom.letter = found ~= nil or script ~= nil
+      atom.language = project.scripts[script]
+      if atom.language then add_language(project, atom.language, 1) end
+    end
     if found then
       project.first = project.first or found
       project[found] = project[found] + 1
@@ -119,7 +140,8 @@ local function same_anchor(left, right)
   if left and right and left.anchor == right.anchor then return left.anchor end
 end
 
-local function resolve_neutrals(units, base, bracket)
+local function resolve_neutrals(units, base, unicode)
+  local bracket = unicode.brackets
   local stack, left_count, right_count, fixed_count = {}, {[0] = 0}, {[0] = 0}, {[0] = 0}
   local previous
   for i, unit in ipairs(units) do
@@ -142,7 +164,7 @@ local function resolve_neutrals(units, base, bracket)
     local cp = unit.cp
     local left, right = units[i - 1], units[i + 1]
     if word_joiners[cp] and left and right and left.strong and left.strong == right.strong then
-      unit.direction = left.strong
+      unit.direction, unit.attachment = left.strong, left
     else
       local pair = quotes[cp] or bracket[cp]
       if pair and pair > 0 then
@@ -161,12 +183,39 @@ local function resolve_neutrals(units, base, bracket)
           opening.direction, unit.direction = found or base, found or base
           opening.fixed, unit.fixed = fixed > 0 and fixed == ltr + rtl, fixed > 0 and fixed == ltr + rtl
           opening.matched, unit.matched = true, true
+          opening.closing = i
         end
       elseif trailing_punctuation[cp] and left and left.anchor then
-        unit.direction, unit.fixed = left.anchor, left.fixed
+        unit.direction, unit.fixed, unit.attachment = left.anchor, left.fixed, left
       end
     end
   end
+  local i = 1
+  while i <= #units do
+    local left, unit = units[i - 1], units[i]
+    local can_attach = left and left.anchor and unit.cp and unicode.terminal(unit.cp)
+      and not quotes[unit.cp] and not bracket[unit.cp] and not unit.anchor
+    if can_attach then
+      local stop = i
+      while units[stop + 1] do
+        local next_unit = units[stop + 1]
+        if not next_unit.cp or next_unit.anchor or quotes[next_unit.cp] or bracket[next_unit.cp]
+            or not unicode.terminal(next_unit.cp) then break end
+        stop = stop + 1
+      end
+      local following = units[stop + 1]
+      if not following or following.space or following.matched or not following.anchor
+          or following.anchor == left.anchor then
+        for j = i, stop do
+          local tail = units[j]
+          tail.direction, tail.fixed, tail.attachment = left.anchor, left.fixed, left
+        end
+      end
+      i = stop
+    end
+    i = i + 1
+  end
+
   for _, unit in ipairs(units) do
     local surrounding = not unit.matched and same_anchor(unit.left, unit.right)
     unit.direction = unit.anchor or unit.direction or surrounding or base
@@ -174,11 +223,67 @@ local function resolve_neutrals(units, base, bracket)
   end
 end
 
-local function resolve_atoms(atoms, base, unicode)
+local function resolve_languages(units, policy)
+  local previous, group = nil, 0
+  for i, unit in ipairs(units) do
+    unit.left_language = previous
+    if unit.letter then
+      if not previous or not policy.same_language(previous.language, unit.language) then group = group + 1 end
+      previous, unit.language_group, unit.index = unit, group, i
+    end
+  end
+  local following
+  for i = #units, 1, -1 do
+    local unit = units[i]
+    unit.right_language = following
+    if unit.letter then following = unit end
+  end
+  for _, unit in ipairs(units) do
+    if unit.closing then
+      local left, right = unit.right_language, units[unit.closing].left_language
+      if left and right and left.index <= right.index and left.language_group == right.language_group then
+        unit.language, units[unit.closing].language = left.language, left.language
+      end
+    elseif not unit.letter and not unit.matched then
+      local left, right = unit.left_language, unit.right_language
+      if unit.attachment then
+        unit.language = unit.attachment.language
+      elseif left and right and policy.same_language(left.language, right.language) then
+        unit.language = left.language
+      end
+    end
+  end
+end
+
+local function resolve_code_units(units)
+  local previous
+  for _, unit in ipairs(units) do
+    unit.left = previous
+    if not unit.space then previous = unit end
+  end
+  local following
+  for i = #units, 1, -1 do
+    local unit = units[i]
+    if unit.strong == "rtl" or (unit.space and unit.left and following
+        and unit.left.strong == "rtl" and following.strong == "rtl") then
+      unit.direction = "rtl"
+    else
+      unit.direction = "ltr"
+    end
+    if not unit.space then following = unit end
+  end
+end
+
+local function resolve_atoms(atoms, base, unicode, policy, use_language, code)
   local units, state, current = {}, unicode.cluster_state(), nil
   local function finish_region()
-    numeric_units(units)
-    resolve_neutrals(units, base, unicode.brackets)
+    if code then
+      resolve_code_units(units)
+    else
+      numeric_units(units)
+      resolve_neutrals(units, base, unicode)
+      if use_language then resolve_languages(units, policy) end
+    end
     units, state, current = {}, unicode.cluster_state(), nil
   end
   for _, atom in ipairs(atoms) do
@@ -190,6 +295,8 @@ local function resolve_atoms(atoms, base, unicode)
       atom.unit = current
       current.size = current.size + 1
       current.strong = current.strong or strong[atom.class]
+      current.letter = current.letter or atom.letter
+      current.language = current.language or atom.language
       if current.size == 1 then
         local cp = atom.cp
         current.decimal = atom.class == 3
@@ -208,39 +315,50 @@ local function resolve_atoms(atoms, base, unicode)
   finish_region()
 end
 
-local function desired(atom, base)
+local function desired(atom, context, options, policy)
   local unit = atom.unit
   if unit.crosses_format then return false end
-  if unit.direction ~= base and (base or unit.fixed) then return unit.direction or false end
-  return false
+  local dir, lang
+  if options.direction.enabled and unit.direction ~= context.direction and (context.direction or unit.fixed) then
+    dir = unit.direction
+  end
+  if options.language.enabled and not context.language_locked
+      and not policy.same_language(unit.language, context.language) then
+    lang = unit.language
+  end
+  return (dir or lang) and {dir = dir, lang = lang} or false
 end
 
-local function format_summary(parts, base)
+local function same_style(a, b, policy)
+  return a == b or (a and b and a.dir == b.dir and policy.same_language(a.lang, b.lang)) or false
+end
+
+local function summarize(parts, context, options, policy)
   local uniform
   for _, part in ipairs(parts) do
     local here
     if part.kind == "format" then
-      local nested = format_summary(part.children, base)
+      local nested = summarize(part.children, context, options, policy)
       here = not part.boundary and nested or false
       part.uniform = here
     elseif part.kind == "text" then
       for _, atom in ipairs(part.atoms) do
-        local value = desired(atom, base)
-        if here == nil then here = value
-        elseif here ~= value then here = false end
+        atom.style = desired(atom, context, options, policy)
+        if here == nil then here = atom.style
+        elseif not same_style(here, atom.style, policy) then here = false end
       end
     else
       here = false
     end
     if here ~= nil then
       if uniform == nil then uniform = here
-      elseif uniform ~= here then uniform = false end
+      elseif not same_style(uniform, here, policy) then uniform = false end
     end
   end
   return uniform
 end
 
-return function(unicode, policy)
+return function(unicode, policy, latex)
   local M = {}
 
   local function collect(parts, input, project, options, context, owner)
@@ -255,6 +373,8 @@ return function(unicode, policy)
       elseif tag == "RawInline" then
         project.hazard = true
         add_atom(project, {})
+      elseif project.target == "latex" and latex.is_rendered(item) then
+        add_atom(project, {})
       else
         local rule = policy.resolve(item, options, context)
         part.rule = rule
@@ -265,19 +385,26 @@ return function(unicode, policy)
           local fixed = direction(rule, nil, policy)
           if tag == "Link" and rule.explicit == nil and rule.direction == "auto" then fixed = "ltr" end
           part.fixed = fixed
+          part.isolated = project.isolated
           add_atom(project, {anchor = fixed, fixed = true})
         elseif tag == "Note" and includes_children(rule, true) then
           part.kind = "note"
           add_atom(project, {})
         elseif includes_children(rule, false) and (formatting[tag]
-            or (tag == "Span" and rule.explicit == nil and rule.direction == "inherit" and rule.role == "prose")) then
+            or (tag == "Span" and rule.explicit == nil and rule.language == nil
+                and rule.direction == "inherit" and rule.role == "prose")) then
           part.kind, part.children = "format", {}
           part.boundary = tag == "Span"
-          collect(part.children, item.content, project, options, context, part)
+          collect(part.children, item.content, project, options, policy.context(rule, context, tag), part)
         elseif label_slot[tag] and includes_children(rule, scope_tag[tag]) then
           part.kind = "scope"
-          part.project = M.project(item.content, options, policy.context(rule))
-          if rule.role == "prose" and tag ~= "Cite" then add_evidence(project, part.project) end
+          local inner_context = policy.context(rule, context, tag)
+          local owned_code = tag == "Span" and #item.content == 1 and item.content[1].tag == "Code"
+            and policy.known_direction(rule.explicit)
+          part.project = M.project(item.content, options, inner_context, project.target, owned_code)
+          if rule.role == "prose" and tag ~= "Cite" then
+            add_evidence(project, part.project, not inner_context.language_locked)
+          end
           project.hazard = project.hazard or part.project.hazard
           add_atom(project, {})
         elseif tag == "Span" or tag == "Link" then
@@ -290,41 +417,95 @@ return function(unicode, policy)
     end
   end
 
-  function M.project(input, options, context)
-    local project = {parts = {}, atoms = {}, ltr = 0, rtl = 0, input = input}
+  function M.project(input, options, context, target, isolated)
+    local project = {
+      parts = {}, atoms = {}, ltr = 0, rtl = 0, input = input, target = target, isolated = isolated,
+      languages = {}, language_order = {},
+      scripts = options.language.enabled and not context.language_locked and options.language.scripts or nil,
+    }
     collect(project.parts, input, project, options, context)
     return project
   end
 
+  M.add_evidence = add_evidence
+
+  function M.text_evidence(text)
+    local evidence = {ltr = 0, rtl = 0}
+    if not utf8.len(text) then return evidence end
+    for _, cp in utf8.codes(text) do
+      local dir = strong[unicode.character(cp)]
+      if dir then
+        evidence.first = evidence.first or dir
+        evidence[dir] = evidence[dir] + 1
+      end
+    end
+    return evidence
+  end
+
+  function M.code_runs(text)
+    local part, project = {}, {atoms = {}, ltr = 0, rtl = 0}
+    add_text(project, part, text, nil, unicode)
+    if project.hazard or project.rtl == 0 then return end
+    resolve_atoms(project.atoms, "ltr", unicode, policy, false, true)
+    local runs, previous = {}, nil
+    for _, atom in ipairs(project.atoms) do
+      local rtl = atom.unit.direction == "rtl"
+      if not previous or rtl ~= previous.rtl then
+        previous = {first = atom.start, rtl = rtl}
+        runs[#runs + 1] = previous
+      end
+      previous.last = atom.stop
+    end
+    return runs
+  end
+
   local function directed(node, base, wanted, explicit)
     if explicit ~= nil or not wanted or wanted == base then return node end
-    if node.tag == "Code" or node.tag == "Span" or node.tag == "Link" then
+    if node.tag == "Span" or node.tag == "Link" then
       node.attributes.dir = wanted
       return node
     end
     return pandoc.Span({node}, {dir = wanted})
   end
 
-  local function render_parts(parts, base, visit_note)
-    local out, pending, pending_direction = pandoc.Inlines{}, pandoc.Inlines{}, nil
-    local function flush()
-      if #pending > 0 then
-        local meaningful = false
-        for _, item in ipairs(pending) do
-          if item.tag ~= "Space" and item.tag ~= "SoftBreak" then meaningful = true break end
-        end
-        if meaningful then
-          out:insert(pandoc.Span(pending, {dir = pending_direction}))
-        else
-          out:extend(pending)
-        end
-        pending = pandoc.Inlines{}
+  local function render_code(part, writer)
+    local item, rule = part.node, part.rule
+    local wanted = part.fixed
+    if not wanted then return item end
+    if writer.target == "latex" and wanted == "ltr" and rule.explicit == nil then
+      local runs = M.code_runs(item.text)
+      if runs then
+        local rendered = latex.render_inline(item, runs, writer)
+        if rendered then return rendered end
       end
     end
-    local function append(node, wanted)
-      if wanted ~= pending_direction then flush() end
-      pending_direction = wanted
-      if wanted and wanted ~= base then pending:insert(node) else out:insert(node) end
+    if wanted == part.isolated then return item end
+    return pandoc.Span({item}, {dir = wanted})
+  end
+
+  local function render_parts(parts, context, visit_note, writer, options, suppressed)
+    local out, pending, pending_style = pandoc.Inlines{}, pandoc.Inlines{}, false
+    local function flush()
+      if #pending == 0 then return end
+      local meaningful = false
+      for _, item in ipairs(pending) do
+        if item.tag ~= "Space" and item.tag ~= "SoftBreak" then meaningful = true break end
+      end
+      if meaningful then
+        local attr = {}
+        if pending_style.dir then attr.dir = pending_style.dir end
+        if pending_style.lang then attr.lang = pending_style.lang end
+        out:insert(pandoc.Span(pending, attr))
+      else
+        out:extend(pending)
+      end
+      pending = pandoc.Inlines{}
+    end
+    local function append(node, style)
+      style = not suppressed and style or false
+      if not same_style(style, pending_style, policy) then flush() end
+      pending_style = style
+      if style then pending:insert(node) else out:insert(node) end
     end
     for _, part in ipairs(parts) do
       local item, rule = part.node, part.rule
@@ -332,28 +513,33 @@ return function(unicode, policy)
         local atoms, i = part.atoms, 1
         if #atoms == 0 then append(item) end
         while i <= #atoms do
-          local start, wanted = i, desired(atoms[i], base)
-          while i < #atoms and desired(atoms[i + 1], base) == wanted do i = i + 1 end
-          local text = item.text:sub(atoms[start].start, atoms[i].stop)
-          append(pandoc.Str(text), wanted)
+          local start, style = i, atoms[i].style
+          while i < #atoms and (suppressed or same_style(atoms[i + 1].style, style, policy)) do i = i + 1 end
+          append(pandoc.Str(item.text:sub(atoms[start].start, atoms[i].stop)), style)
           i = i + 1
         end
       elseif part.kind == "text" then
-        append(item, desired(part.atoms[1], base))
+        append(item, part.atoms[1].style)
       elseif part.kind == "format" then
-        item.content = render_parts(part.children, part.uniform or base, visit_note)
+        local inner = policy.context(rule, context, item.tag)
+        item.content = render_parts(part.children, inner, visit_note, writer, options, suppressed or part.uniform)
         append(item, part.uniform)
-      elseif part.kind == "fixed" then
-        append(directed(item, base, part.fixed, rule.explicit))
+      elseif part.kind == "fixed" and options.direction.enabled then
+        if item.tag == "Code" then append(render_code(part, writer))
+        else append(directed(item, context.direction, part.fixed, rule.explicit)) end
       elseif part.kind == "scope" then
-        local inner = direction(rule, base, policy)
-        if rule.explicit == nil and rule.direction == "auto" and rule.role == "prose" then
-          inner = part.project.first or base
+        local inner = direction(rule, context.direction, policy)
+        if options.direction.enabled and rule.explicit == nil and rule.direction == "auto" and rule.role == "prose" then
+          inner = part.project.first or context.direction
         end
-        item.content = M.render(part.project, inner, visit_note)
-        append(directed(item, base, inner, rule.explicit))
+        local marked = rule.explicit ~= nil or (options.direction.enabled and inner ~= context.direction)
+        local scope = policy.context(rule, context, item.tag, {direction = inner or false, mark_direction = marked})
+        item.content = M.render(part.project, scope, visit_note, writer, options)
+        if options.direction.enabled then item = directed(item, context.direction, inner, rule.explicit) end
+        append(item)
       elseif part.kind == "note" and visit_note then
-        item.content = visit_note(item.content, policy.context(rule, direction(rule, base, policy)))
+        local base = direction(rule, context.direction, policy)
+        item.content = visit_note(item.content, policy.context(rule, context, "Note", {direction = base or false}))
         append(item)
       else
         append(item)
@@ -363,11 +549,11 @@ return function(unicode, policy)
     return out
   end
 
-  function M.render(project, base, visit_note)
+  function M.render(project, context, visit_note, writer, options)
     if project.hazard then return project.input end
-    resolve_atoms(project.atoms, base, unicode)
-    format_summary(project.parts, base)
-    return render_parts(project.parts, base, visit_note)
+    resolve_atoms(project.atoms, context.direction, unicode, policy, project.scripts ~= nil)
+    summarize(project.parts, context, options, policy)
+    return render_parts(project.parts, context, visit_note, writer, options)
   end
 
   return M

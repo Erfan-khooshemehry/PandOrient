@@ -22,7 +22,16 @@ local function hard(class)
 end
 
 return function(data)
-  local M = {brackets = data.brackets}
+  local M = {brackets = data.brackets, script_names = {}}
+  for _, name in ipairs(data.script_names) do M.script_names[name] = true end
+
+  function M.script(cp)
+    return data.script_names[range_value(data.scripts, cp)]
+  end
+
+  function M.terminal(cp)
+    return range_value(data.terminals, cp) ~= 0
+  end
 
   function M.character(cp)
     return range_value(data.characters, cp)
